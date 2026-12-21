@@ -66,10 +66,20 @@ function hourBucket(timestamp: string | undefined): string | null {
   return new Date(time).toISOString().slice(0, 13)
 }
 
+type FilterMeta = {
+  kind: string
+  role: RoleKey
+  event: string
+  issue: number | null
+  seq: number | null
+  commit: string
+  at: string | null
+}
+
 function elementalsFilter(
   role: RoleKey,
   payload: unknown,
-): { key: string } | null {
+): { key: string; meta: FilterMeta } | null {
   const push = pushPayload.safeParse(payload)
   if (!push.success) return null
   const { ref, after } = push.data
@@ -91,20 +101,62 @@ function elementalsFilter(
         key: bucket
           ? `elementals-lead-signal-${token}-${bucket}`
           : `elementals-lead-signal-${token}-${after}`,
+        meta: {
+          kind: 'signal',
+          role,
+          event: 'agent-status',
+          issue: Number(token) || null,
+          seq: Number(match[1]) || null,
+          commit: after,
+          at: push.data.head_commit?.timestamp ?? null,
+        },
       }
     }
     const token = tokens[role]
     if (!token || token === '0') return null
-    return { key: `elementals-${role}-${token}` }
+    return {
+      key: `elementals-${role}-${token}`,
+      meta: {
+        kind: 'signal',
+        role,
+        event: 'agent-status',
+        issue: Number(token) || null,
+        seq: Number(match[1]) || null,
+        commit: after,
+        at: push.data.head_commit?.timestamp ?? null,
+      },
+    }
   }
   if (role === 'l' && ref.startsWith('refs/heads/agent-events-')) {
     const message = push.data.head_commit?.message ?? ''
     const bell = /^agent-event\s+(\S+)\s+(\S+)\s+issue-(\d+)/.exec(message)
     const bucket = hourBucket(push.data.head_commit?.timestamp)
     if (bell && bucket) {
-      return { key: `elementals-lead-bell-${bell[1]}-${bell[2]}-issue-${bell[3]}-${bucket}` }
+      return {
+        key: `elementals-lead-bell-${bell[1]}-${bell[2]}-issue-${bell[3]}-${bucket}`,
+        meta: {
+          kind: 'bell',
+          role,
+          event: bell[2],
+          issue: Number(bell[3]),
+          seq: null,
+          commit: after,
+          at: push.data.head_commit?.timestamp ?? null,
+        },
+      }
     }
-    return { key: `elementals-lead-bell-${after}` }
+    return {
+      key: `elementals-lead-bell-${after}`,
+      meta: {
+        kind: 'bell',
+        role,
+        event: bell?.[2] ?? 'unknown',
+        issue: bell ? Number(bell[3]) : null,
+        seq: null,
+        commit: after,
+        at: push.data.head_commit?.timestamp ?? null,
+      },
+    }
   }
   return null
 }
@@ -148,8 +200,9 @@ export async function github(
           key: filtered.key,
           type,
           text: JSON.stringify({
-            repository: (summary.data as { repository?: unknown }).repository,
+            ...filtered.meta,
             ref: (summary.data as { ref?: string }).ref,
+            repository: (summary.data as { repository?: unknown }).repository,
             sender: (summary.data as { sender?: unknown }).sender ?? undefined,
           }),
         },
