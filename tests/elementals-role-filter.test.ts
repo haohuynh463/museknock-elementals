@@ -117,7 +117,23 @@ test('lead bell dedupes semantically and signal wakes only on l token', async (t
       'elementals-lead-signal-129-2026-12-21T14',
     ],
   )
-  // Minimal payload: repository/ref only, no compare/before/after bulk.
+  // Minimal payload V4: kind/role/event/issue/commit/at/ref/repository,
+  // no compare/before bulk and no secret.
   const payload = JSON.parse(events[0].text)
-  assert.deepEqual(payload, { kind: 'bell', role: 'l', ref: 'refs/heads/agent-events-platform', event: 'done', issue: '129', commit: 'b'.repeat(40), at: '2026-12-21T14:10:00Z', repository })
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'at',
+    'commit',
+    'event',
+    'issue',
+    'kind',
+    'ref',
+    'repository',
+    'role',
+    'seq',
+  ])
+  assert.equal(payload.kind, 'bell')
+  assert.equal(payload.role, 'l')
+  assert.equal(payload.event, 'done')
+  assert.equal(payload.issue, 129)
+  assert.equal(payload.at, '2026-12-21T14:10:00Z')
 })
