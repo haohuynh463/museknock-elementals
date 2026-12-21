@@ -55,9 +55,16 @@ const signalPattern =
 const pushPayload = z.object({
   ref: z.string(),
   after: z.string(),
-  head_commit: z.object({ message: z.string() }).nullish(),
+  head_commit: z.object({ message: z.string(), timestamp: z.string().optional() }).nullish(),
   commits: z.array(z.object({ message: z.string() })).optional(),
 })
+
+function hourBucket(timestamp: string | undefined): string | null {
+  if (!timestamp) return null
+  const time = Date.parse(timestamp)
+  if (!Number.isFinite(time)) return null
+  return new Date(time).toISOString().slice(0, 13)
+}
 
 function elementalsFilter(
   role: RoleKey,
@@ -76,12 +83,27 @@ function elementalsFilter(
     const tokens = Object.fromEntries(
       roleKeys.map((key, index) => [key, match[index + 2]]),
     ) as Record<RoleKey, string>
-    if (role === 'l') return { key: `elementals-lead-signal-${match[1]}` }
+    if (role === 'l') {
+      const token = tokens.l
+      if (!token || token === '0') return null
+      const bucket = hourBucket(push.data.head_commit?.timestamp)
+      return {
+        key: bucket
+          ? `elementals-lead-signal-${token}-${bucket}`
+          : `elementals-lead-signal-${token}-${after}`,
+      }
+    }
     const token = tokens[role]
     if (!token || token === '0') return null
     return { key: `elementals-${role}-${token}` }
   }
   if (role === 'l' && ref.startsWith('refs/heads/agent-events-')) {
+    const message = push.data.head_commit?.message ?? ''
+    const bell = /^agent-event\s+(\S+)\s+(\S+)\s+issue-(\d+)/.exec(message)
+    const bucket = hourBucket(push.data.head_commit?.timestamp)
+    if (bell && bucket) {
+      return { key: `elementals-lead-bell-${bell[1]}-${bell[2]}-issue-${bell[3]}-${bucket}` }
+    }
     return { key: `elementals-lead-bell-${after}` }
   }
   return null
@@ -121,7 +143,17 @@ export async function github(
     const filtered = elementalsFilter(role as RoleKey, payload)
     if (!filtered) return { response }
     return {
-      events: [{ key: filtered.key, type, text: JSON.stringify(summary.data) }],
+      events: [
+        {
+          key: filtered.key,
+          type,
+          text: JSON.stringify({
+            repository: summary.data.repository,
+            ref: (summary.data as { ref?: string }).ref,
+            sender: summary.data.sender ?? undefined,
+          }),
+        },
+      ],
       response,
     }
   }

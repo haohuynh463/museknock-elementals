@@ -28,6 +28,7 @@ function signal(seq: number, tokens: Partial<Record<string, string>> = {}) {
     before: 'a'.repeat(40),
     after: String(seq).padStart(40, '0'),
     head_commit: {
+      timestamp: '2026-12-21T14:05:00Z',
       message:
         `agent-status s${seq} g=${value('g')} p=${value('p')} t=${value('t')} ` +
         `q=${value('q')} c=${value('c')} l=${value('l')}`,
@@ -75,26 +76,48 @@ test('worker role wakes only on its own non-zero token change', async (t) => {
   )
 })
 
-test('lead receives bells and signal changes, deduped by after/seq', async (t) => {
+test('lead bell dedupes semantically and signal wakes only on l token', async (t) => {
   const worker = await startConfiguredWorker(undefined, {
     GITHUB_WEBHOOK_SECRET: secret,
     ELEMENTALS_ROLE_KEY: 'l',
   })
   t.after(() => worker.close())
+  const bell = (after: string, timestamp = '2026-12-21T14:10:00Z') => ({
+    repository,
+    ref: 'refs/heads/agent-events-platform',
+    before: 'a'.repeat(40),
+    after,
+    head_commit: { message: 'agent-event platform done issue-129', timestamp },
+  })
+  assert.equal((await post(worker.url, bell('b'.repeat(40)))).status, 200)
+  // Echo with a different after SHA, same semantic event and hour: deduped.
+  assert.equal((await post(worker.url, bell('c'.repeat(40)))).status, 200)
+  // Same event in the next hour bucket wakes again (documented residual).
   assert.equal(
-    (await post(worker.url, push('refs/heads/agent-events-platform', 'b'.repeat(40)))).status,
+    (await post(worker.url, bell('d'.repeat(40), '2026-12-21T15:01:00Z'))).status,
     200,
   )
-  // Duplicate bell delivery: deduped.
+  // Unparseable bell message fails open by after SHA.
   assert.equal(
-    (await post(worker.url, push('refs/heads/agent-events-platform', 'b'.repeat(40)))).status,
+    (await post(worker.url, push('refs/heads/agent-events-qa', 'e'.repeat(40)))).status,
     200,
   )
+  // Signal with l=0 does not wake Lead; l non-zero wakes once per token+bucket.
   assert.equal((await post(worker.url, signal(1, { t: '222' }))).status, 200)
-  assert.equal((await post(worker.url, push('refs/heads/main', 'e'.repeat(40)))).status, 200)
+  assert.equal((await post(worker.url, signal(2, { l: '129' }))).status, 200)
+  assert.equal((await post(worker.url, signal(3, { l: '129' }))).status, 200)
+  assert.equal((await post(worker.url, push('refs/heads/main', 'f'.repeat(40)))).status, 200)
   const events = await worker.storedEvents()
   assert.deepEqual(
     events.map((event) => event.key),
-    [`elementals-lead-bell-${'b'.repeat(40)}`, 'elementals-lead-signal-1'],
+    [
+      'elementals-lead-bell-platform-done-issue-129-2026-12-21T14',
+      'elementals-lead-bell-platform-done-issue-129-2026-12-21T15',
+      `elementals-lead-bell-${'e'.repeat(40)}`,
+      'elementals-lead-signal-129-2026-12-21T14',
+    ],
   )
+  // Minimal payload: repository/ref only, no compare/before/after bulk.
+  const payload = JSON.parse(events[0].text)
+  assert.deepEqual(Object.keys(payload).sort(), ['ref', 'repository'])
 })
