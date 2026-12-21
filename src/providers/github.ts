@@ -148,9 +148,9 @@ export async function github(
           key: filtered.key,
           type,
           text: JSON.stringify({
-            repository: summary.data.repository,
+            repository: (summary.data as { repository?: unknown }).repository,
             ref: (summary.data as { ref?: string }).ref,
-            sender: summary.data.sender ?? undefined,
+            sender: (summary.data as { sender?: unknown }).sender ?? undefined,
           }),
         },
       ],
