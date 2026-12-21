@@ -17,14 +17,13 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test
-      - name: Bundle dry-run and checksum
+      - name: Build bundle and checksum
         run: |
-          npx wrangler deploy --dry-run --minify --outdir dist-bundle
-          sha256sum dist-bundle/index.js | tee bundle-sha256.txt
+          npx wrangler deploy --dry-run --minify --outdir dist
+          sha256sum dist/index.js | tee bundle-sha256.txt
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ github.sha }}
           path: |
-            dist-bundle/index.js
+            dist/index.js
             bundle-sha256.txt
-          retention-days: 14
