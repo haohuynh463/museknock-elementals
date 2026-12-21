@@ -40,6 +40,53 @@ const summaries = new Map<string, z.ZodType>(
 )
 const ping = z.object({ zen: z.string() })
 
+// Elementals role filter (local patch on pinned upstream): when
+// ELEMENTALS_ROLE_KEY is set (g/p/t/q/c for workers, l for Lead), GitHub
+// pushes only become notifications for the owning role. Worker roles wake
+// only when their token in the agent-status signal commit message is
+// non-zero; the event key carries the token value so store dedupe makes a
+// repeated signal with the same token a no-op while a changed non-zero
+// token wakes again. Lead additionally receives agent-events-* bell pushes
+// and every agent-status signal change. Unset keeps upstream behavior.
+const roleKeys = ['g', 'p', 't', 'q', 'c', 'l'] as const
+type RoleKey = (typeof roleKeys)[number]
+const signalPattern =
+  /agent-status s(\d+) g=(\S+) p=(\S+) t=(\S+) q=(\S+) c=(\S+) l=(\S+)/
+const pushPayload = z.object({
+  ref: z.string(),
+  after: z.string(),
+  head_commit: z.object({ message: z.string() }).nullish(),
+  commits: z.array(z.object({ message: z.string() })).optional(),
+})
+
+function elementalsFilter(
+  role: RoleKey,
+  payload: unknown,
+): { key: string } | null {
+  const push = pushPayload.safeParse(payload)
+  if (!push.success) return null
+  const { ref, after } = push.data
+  if (ref === 'refs/heads/agent-status') {
+    const message =
+      push.data.head_commit?.message ??
+      push.data.commits?.[push.data.commits.length - 1]?.message ??
+      ''
+    const match = signalPattern.exec(message)
+    if (!match) return null
+    const tokens = Object.fromEntries(
+      roleKeys.map((key, index) => [key, match[index + 2]]),
+    ) as Record<RoleKey, string>
+    if (role === 'l') return { key: `elementals-lead-signal-${match[1]}` }
+    const token = tokens[role]
+    if (!token || token === '0') return null
+    return { key: `elementals-${role}-${token}` }
+  }
+  if (role === 'l' && ref.startsWith('refs/heads/agent-events-')) {
+    return { key: `elementals-lead-bell-${after}` }
+  }
+  return null
+}
+
 export async function github(
   request: Request,
   env: WorkerEnv['Bindings'],
@@ -66,6 +113,18 @@ export async function github(
   if (!schema) return { response }
   const summary = schema.safeParse(payload)
   if (!summary.success) throw new HTTPException(400, { message: 'Invalid GitHub event payload' })
+  const role = env.ELEMENTALS_ROLE_KEY
+  if (role) {
+    if (!(roleKeys as readonly string[]).includes(role) || type !== 'push') {
+      return { response }
+    }
+    const filtered = elementalsFilter(role as RoleKey, payload)
+    if (!filtered) return { response }
+    return {
+      events: [{ key: filtered.key, type, text: JSON.stringify(summary.data) }],
+      response,
+    }
+  }
   // GitHub signs only the body. Changing a delivery ID on a replay must not create another event.
   const key = Buffer.from(await crypto.subtle.digest('SHA-256', body)).toString('hex')
   return { events: [{ key, type, text: JSON.stringify(summary.data) }], response }

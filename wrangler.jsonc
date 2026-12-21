@@ -2,6 +2,10 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "museknock",
   "keep_vars": true,
+  "vars": {
+    "ELEMENTALS_ROLE_KEY": "",
+    "CIRCUIT_BREAKER": "{\"enabled\":true,\"maxAttempts\":200,\"maxAttemptsPerSource\":100,\"suppressReturns\":true}"
+  },
   "main": "src/index.ts",
   "compatibility_date": "2026-11-19",
   "triggers": { "crons": ["*/5 * * * *"] },

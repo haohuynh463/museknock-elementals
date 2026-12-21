@@ -1,0 +1,100 @@
+import assert from 'node:assert/strict'
+import { createHmac, randomUUID } from 'node:crypto'
+import { test } from 'node:test'
+import { startConfiguredWorker } from './worker.ts'
+
+const secret = 'github-webhook-test-secret'
+const repository = { full_name: 'example/project' }
+
+function post(origin: URL, payload: unknown) {
+  const body = JSON.stringify(payload)
+  return fetch(new URL('/v1/hooks/github', origin), {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-GitHub-Event': 'push',
+      'X-GitHub-Delivery': randomUUID(),
+      'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex'),
+    },
+    body,
+  })
+}
+
+function signal(seq: number, tokens: Partial<Record<string, string>> = {}) {
+  const value = (key: string) => tokens[key] ?? '0'
+  return {
+    repository,
+    ref: 'refs/heads/agent-status',
+    before: 'a'.repeat(40),
+    after: String(seq).padStart(40, '0'),
+    head_commit: {
+      message:
+        `agent-status s${seq} g=${value('g')} p=${value('p')} t=${value('t')} ` +
+        `q=${value('q')} c=${value('c')} l=${value('l')}`,
+    },
+  }
+}
+
+function push(ref: string, after: string) {
+  return { repository, ref, before: 'a'.repeat(40), after }
+}
+
+test('worker role wakes only on its own non-zero token change', async (t) => {
+  const worker = await startConfiguredWorker(undefined, {
+    GITHUB_WEBHOOK_SECRET: secret,
+    ELEMENTALS_ROLE_KEY: 't',
+  })
+  t.after(() => worker.close())
+  // Other role assigned, own token zero: no wake.
+  assert.equal((await post(worker.url, signal(1, { g: '111' }))).status, 200)
+  // Own bell, other bell, PR branch, main: no wake.
+  assert.equal(
+    (await post(worker.url, push('refs/heads/agent-events-platform', 'b'.repeat(40)))).status,
+    200,
+  )
+  assert.equal(
+    (await post(worker.url, push('refs/heads/agent-events-qa', 'c'.repeat(40)))).status,
+    200,
+  )
+  assert.equal(
+    (await post(worker.url, push('refs/heads/feat/issue-1-x', 'd'.repeat(40)))).status,
+    200,
+  )
+  assert.equal((await post(worker.url, push('refs/heads/main', 'e'.repeat(40)))).status, 200)
+  assert.equal((await worker.storedEvents()).length, 0)
+  // Own token non-zero: wake once; same token repeated signal: deduped.
+  assert.equal((await post(worker.url, signal(2, { t: '222' }))).status, 200)
+  assert.equal((await post(worker.url, signal(3, { t: '222' }))).status, 200)
+  // Token back to zero: no wake. New non-zero token: wake again.
+  assert.equal((await post(worker.url, signal(4))).status, 200)
+  assert.equal((await post(worker.url, signal(5, { t: '333' }))).status, 200)
+  const events = await worker.storedEvents()
+  assert.deepEqual(
+    events.map((event) => event.key),
+    ['elementals-t-222', 'elementals-t-333'],
+  )
+})
+
+test('lead receives bells and signal changes, deduped by after/seq', async (t) => {
+  const worker = await startConfiguredWorker(undefined, {
+    GITHUB_WEBHOOK_SECRET: secret,
+    ELEMENTALS_ROLE_KEY: 'l',
+  })
+  t.after(() => worker.close())
+  assert.equal(
+    (await post(worker.url, push('refs/heads/agent-events-platform', 'b'.repeat(40)))).status,
+    200,
+  )
+  // Duplicate bell delivery: deduped.
+  assert.equal(
+    (await post(worker.url, push('refs/heads/agent-events-platform', 'b'.repeat(40)))).status,
+    200,
+  )
+  assert.equal((await post(worker.url, signal(1, { t: '222' }))).status, 200)
+  assert.equal((await post(worker.url, push('refs/heads/main', 'e'.repeat(40)))).status, 200)
+  const events = await worker.storedEvents()
+  assert.deepEqual(
+    events.map((event) => event.key),
+    [`elementals-lead-bell-${'b'.repeat(40)}`, 'elementals-lead-signal-1'],
+  )
+})
