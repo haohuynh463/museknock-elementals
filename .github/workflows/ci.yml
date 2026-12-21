@@ -16,7 +16,9 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run check
-      - run: npm test 2>&1 | tee test-output.txt
+      - name: Test
+        shell: bash
+        run: set -o pipefail; npm test 2>&1 | tee test-output.txt
       - name: Build bundle and checksum
         run: |
           npx wrangler deploy --dry-run --minify --outdir dist
