@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Response } from 'miniflare'
-import { autoRearmResetAt, breakerWarning, isAutoRearmDue } from '../src/circuit-breaker.ts'
+import { autoRearmResetAt, breakerWarning, isAutoRearmDue } from '../src/breaker-policy.ts'
 import { connect } from './mcp-client.ts'
 import { startConfiguredWorker, waitForAssertion } from './worker.ts'
 
