@@ -8,6 +8,61 @@ export type HookEvent = Omit<Delivery, 'id'> & {
   coalesceKey?: string
 }
 type State = 'queued' | 'sending' | 'sent' | 'unknown' | 'suppressed' | 'expired'
+
+// Receipt ledger (Elementals patch): one durable row per GitHub delivery
+// GUID so a wake lost after HTTP 200 can be traced through filter, dedupe,
+// queue, send and destination outcome without redelivering. Rows carry no
+// secret and no payload body: only GUID, seq, role/token transition, ref,
+// commit and stage timestamps. Retention is capped (see receiptCap) and
+// pruned with the same history lifetime as events. Ledger writes are
+// fail-open: a ledger error must never lose a wake, so callers catch and
+// count failures in receipt_metrics instead of failing delivery.
+export type ReceiptStage =
+  | 'accepted'
+  | 'suppressed'
+  | 'queued'
+  | 'deduped'
+  | 'sending'
+  | 'retry_queued'
+  | 'sent'
+  | 'unknown'
+  | 'expired'
+export type ReceiptLedgerInput = {
+  guid: string
+  seq: number | null
+  role: string
+  token: string | null
+  decision: 'accepted' | 'suppressed'
+  reason?: string
+  eventKey?: string
+  ref?: string
+  commit?: string
+  receivedAt?: number
+}
+export type ReceiptLedgerEntry = {
+  guid: string
+  seq: number | null
+  role: string
+  tokenFrom: string | null
+  tokenTo: string | null
+  decision: string
+  reason: string | null
+  stage: ReceiptStage
+  eventKey: string | null
+  eventId: string | null
+  ref: string | null
+  commit: string | null
+  receivedAt: number
+  updatedAt: number
+  queuedAt: number | null
+  sendStartedAt: number | null
+  sendEndedAt: number | null
+  destinationStatus: string | null
+  duplicateCount: number
+  alert: boolean
+  alertReason: string | null
+}
+type ReceiptRow = Omit<ReceiptLedgerEntry, 'alert' | 'alertReason'>
 type Receipt =
   | { id: string; state: State; duplicate: boolean }
   | { invalidBreaker: true }
@@ -27,6 +82,8 @@ const deliveriesPerMinute = 3
 const pendingLifetime = 60 * minute
 const deliveryTimeout = 2 * minute
 const historyLifetime = 7 * 24 * 60 * minute
+const receiptCap = 200
+const receiptAlertAfter = 2 * minute
 
 const typeFiltered = `json_array_length(types) > 0 AND
   NOT EXISTS (SELECT 1 FROM json_each(types) WHERE value = events.type)`
@@ -39,6 +96,10 @@ const blockedByRule = `EXISTS (
 
 const chatRetry = `LEFT JOIN delivery_retries r ON r.destination = events.destination
   AND r.vmId = events.vmId AND r.sessionId = events.sessionId`
+
+const receiptSelect = `SELECT guid, seq, role, tokenFrom, tokenTo, decision, reason, stage,
+  eventKey, eventId, ref, commitSha AS commit, receivedAt, updatedAt, queuedAt,
+  sendStartedAt, sendEndedAt, destinationStatus, duplicateCount FROM receipt_ledger`
 
 function decodeRule(row: RuleRow): Rule {
   return { source: row.source, paused: row.paused === 1, types: JSON.parse(row.types) }
@@ -137,6 +198,34 @@ export class DeliveryQueue {
         PRIMARY KEY (destination, name)
       );
       CREATE UNIQUE INDEX IF NOT EXISTS active_side_chat ON side_chats(destination) WHERE active = 1;
+      CREATE TABLE IF NOT EXISTS receipt_ledger (
+        guid TEXT NOT NULL PRIMARY KEY,
+        seq INTEGER,
+        role TEXT NOT NULL,
+        tokenFrom TEXT,
+        tokenTo TEXT,
+        decision TEXT NOT NULL,
+        reason TEXT,
+        stage TEXT NOT NULL,
+        eventKey TEXT,
+        eventId TEXT,
+        ref TEXT,
+        commitSha TEXT,
+        receivedAt INTEGER NOT NULL,
+        updatedAt INTEGER NOT NULL,
+        queuedAt INTEGER,
+        sendStartedAt INTEGER,
+        sendEndedAt INTEGER,
+        destinationStatus TEXT,
+        duplicateCount INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS receipt_seq ON receipt_ledger(seq, receivedAt);
+      CREATE INDEX IF NOT EXISTS receipt_event_key ON receipt_ledger(eventKey, receivedAt);
+      CREATE INDEX IF NOT EXISTS receipt_event_id ON receipt_ledger(eventId);
+      CREATE TABLE IF NOT EXISTS receipt_metrics (
+        key TEXT NOT NULL PRIMARY KEY,
+        value INTEGER NOT NULL DEFAULT 0
+      );
     `)
   }
 
@@ -210,8 +299,11 @@ export class DeliveryQueue {
   }
 
   enqueue(event: HookEvent): Receipt {
-    if (this.invalidBreaker) return { invalidBreaker: true }
-    return this.storage.transactionSync(() => {
+    if (this.invalidBreaker) {
+      this.noteReceiptStage({ eventKey: event.key }, 'suppressed', { reason: 'invalid_breaker' })
+      return { invalidBreaker: true }
+    }
+    const receipt = this.storage.transactionSync((): Receipt => {
       const now = Date.now()
       this.prune(now)
       const existing = this.sql
@@ -279,6 +371,21 @@ export class DeliveryQueue {
         .one()
       return { id, state, duplicate: false }
     })
+    // Ledger transition after the delivery transaction commits, fail-open.
+    if ('duplicate' in receipt && receipt.duplicate) {
+      this.noteReceiptStage({ eventKey: event.key }, 'deduped', { eventId: receipt.id })
+    } else if ('noDestination' in receipt) {
+      this.noteReceiptStage({ eventKey: event.key }, 'suppressed', { reason: 'no_destination' })
+    } else if ('limited' in receipt) {
+      this.noteReceiptStage({ eventKey: event.key }, 'suppressed', { reason: 'rate_limited' })
+    } else if ('state' in receipt) {
+      this.noteReceiptStage(
+        { eventKey: event.key },
+        receipt.state === 'queued' ? 'queued' : 'suppressed',
+        { eventId: receipt.id, reason: receipt.state === 'queued' ? undefined : receipt.state },
+      )
+    }
+    return receipt
   }
 
   recordLeases(vmIds: string[]) {
@@ -318,7 +425,7 @@ export class DeliveryQueue {
 
   claim(leasedVmIds: string[]): Claim | null {
     if (!leasedVmIds.length || this.invalidBreaker) return null
-    return this.storage.transactionSync(() => {
+    const claimed = this.storage.transactionSync(() => {
       const now = Date.now()
       this.prune(now)
       this.sql.exec('DELETE FROM authorizations WHERE startedAt <= ?', now - minute)
@@ -359,10 +466,12 @@ export class DeliveryQueue {
       }
       return this.breaker ? this.breaker.authorize(event.source, attempt, now, grant) : grant()
     })
+    if (claimed) this.noteReceiptStage({ eventId: claimed.id }, 'sending')
+    return claimed
   }
 
   finish(id: string, attempt: string, outcome: Outcome): boolean {
-    return this.storage.transactionSync(() => {
+    const result = this.storage.transactionSync((): { ok: boolean; stage?: ReceiptStage } => {
       const now = Date.now()
       this.prune(now)
       const current = this.sql
@@ -380,8 +489,8 @@ export class DeliveryQueue {
           attempt,
         )
         .toArray()[0]
-      if (!current) return false
-      if (current.outcome !== null) return current.outcome === outcome
+      if (!current) return { ok: false }
+      if (current.outcome !== null) return { ok: current.outcome === outcome }
 
       if (outcome === 'side_chat_missing') {
         const { destination, sessionId, vmId } = current
@@ -398,7 +507,7 @@ export class DeliveryQueue {
           "UPDATE events SET state = 'suppressed', reason = COALESCE(reason, ?), outcome = ?, text = '' WHERE id = ?",
           outcome, outcome, id,
         )
-        return true
+        return { ok: true, stage: 'suppressed' }
       }
 
       const state = outcome === 'not_sent' ? current.retryState : outcome
@@ -420,8 +529,180 @@ export class DeliveryQueue {
           now + minute, id,
         )
       }
-      return true
+      return {
+        ok: true,
+        stage: state === 'queued' ? 'retry_queued' : (state as ReceiptStage),
+      }
     })
+    if (result.ok && result.stage) {
+      this.noteReceiptStage({ eventId: id }, result.stage, {
+        destinationStatus: outcome,
+        reason: outcome === 'side_chat_missing' ? outcome : undefined,
+      })
+    }
+    return result.ok
+  }
+
+
+  // --- Receipt ledger -----------------------------------------------------
+  // recordReceipt is idempotent by GUID: a redelivery of the same GUID
+  // bumps duplicateCount and never creates a second row or a second wake.
+  recordReceipt(input: ReceiptLedgerInput): { duplicate: boolean; entry: ReceiptLedgerEntry } {
+    return this.storage.transactionSync(() => {
+      const now = input.receivedAt ?? Date.now()
+      const existing = this.receiptRow('guid = ?', input.guid)
+      if (existing) {
+        this.sql.exec(
+          'UPDATE receipt_ledger SET duplicateCount = duplicateCount + 1, updatedAt = ? WHERE guid = ?',
+          now, input.guid,
+        )
+        return { duplicate: true, entry: this.receiptEntry(this.receiptRow('guid = ?', input.guid)!, now) }
+      }
+      const previous = this.sql
+        .exec<{ tokenTo: string | null }>(
+          'SELECT tokenTo FROM receipt_ledger WHERE role = ? ORDER BY receivedAt DESC, rowid DESC LIMIT 1',
+          input.role,
+        )
+        .toArray()[0]
+      this.sql.exec(
+        `INSERT INTO receipt_ledger
+           (guid, seq, role, tokenFrom, tokenTo, decision, reason, stage, eventKey, ref, commitSha, receivedAt, updatedAt)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        input.guid, input.seq, input.role, previous?.tokenTo ?? null, input.token,
+        input.decision, input.reason ?? null,
+        input.decision === 'accepted' ? 'accepted' : 'suppressed',
+        input.eventKey ?? null, input.ref ?? null, input.commit ?? null, now, now,
+      )
+      this.pruneReceipts(now)
+      return { duplicate: false, entry: this.receiptEntry(this.receiptRow('guid = ?', input.guid)!, now) }
+    })
+  }
+
+  // Read-only snapshot for Lead/watchdog: filter by GUID or seq, newest
+  // first, bounded limit. alert=true marks an accepted receipt with no
+  // terminal outcome 120s after receipt (HTTP 200 but no wake), so a
+  // watchdog polling this tool can alert without redelivering.
+  listReceipts(query: { guid?: string; seq?: number; limit?: number } = {}) {
+    const now = Date.now()
+    this.pruneReceipts(now)
+    this.syncReceiptStages(now)
+    const limit = Math.min(100, Math.max(1, Math.floor(query.limit ?? 20)))
+    const rows = query.guid
+      ? this.sql.exec<ReceiptRow>(`${receiptSelect} WHERE guid = ? ORDER BY receivedAt DESC LIMIT ?`, query.guid, limit)
+      : query.seq !== undefined
+        ? this.sql.exec<ReceiptRow>(`${receiptSelect} WHERE seq = ? ORDER BY receivedAt DESC LIMIT ?`, query.seq, limit)
+        : this.sql.exec<ReceiptRow>(`${receiptSelect} ORDER BY receivedAt DESC LIMIT ?`, limit)
+    const failures = this.sql
+      .exec<{ value: number }>("SELECT value FROM receipt_metrics WHERE key = 'ledger_write_failures'")
+      .toArray()[0]
+    return {
+      generatedAt: now,
+      alertAfterMs: receiptAlertAfter,
+      ledgerWriteFailures: failures?.value ?? 0,
+      receipts: rows.toArray().map((row) => this.receiptEntry(row, now)),
+    }
+  }
+
+  // Fail-open metric: counted when a ledger write throws so the wake path
+  // can continue. Swallows its own errors.
+  recordReceiptFailure(): void {
+    try {
+      this.sql.exec(
+        `INSERT INTO receipt_metrics (key, value) VALUES ('ledger_write_failures', 1)
+         ON CONFLICT(key) DO UPDATE SET value = value + 1`,
+      )
+    } catch {
+      // Metric storage itself is unavailable; delivery still proceeds.
+    }
+  }
+
+  // Stage transition by event key (enqueue path) or event id (send path).
+  // Terminal stages never regress; a duplicate enqueue only counts.
+  noteReceiptStage(
+    match: { eventKey?: string; eventId?: string },
+    stage: ReceiptStage,
+    detail: { eventId?: string; reason?: string; destinationStatus?: string } = {},
+  ): void {
+    try {
+      this.storage.transactionSync(() => {
+        const now = Date.now()
+        const row = match.eventId
+          ? this.receiptRow('eventId = ?', match.eventId)
+          : match.eventKey
+            ? this.sql.exec<ReceiptRow>(
+                `${receiptSelect} WHERE eventKey = ? ORDER BY receivedAt DESC, rowid DESC LIMIT 1`,
+                match.eventKey,
+              ).toArray()[0]
+            : undefined
+        if (!row) return
+        const terminal = row.stage === 'sent' || row.stage === 'unknown' || row.stage === 'suppressed' || row.stage === 'expired'
+        if (stage === 'deduped') {
+          this.sql.exec(
+            'UPDATE receipt_ledger SET duplicateCount = duplicateCount + 1, updatedAt = ? WHERE guid = ?',
+            now, row.guid,
+          )
+          if (terminal || row.stage === 'queued' || row.stage === 'sending') return
+        } else if (terminal) {
+          return
+        }
+        this.sql.exec(
+          `UPDATE receipt_ledger SET stage = ?, updatedAt = ?,
+             eventId = COALESCE(?, eventId),
+             reason = COALESCE(?, reason),
+             destinationStatus = COALESCE(?, destinationStatus),
+             queuedAt = CASE WHEN ? = 'queued' THEN COALESCE(queuedAt, ?) ELSE queuedAt END,
+             sendStartedAt = CASE WHEN ? = 'sending' THEN ? ELSE sendStartedAt END,
+             sendEndedAt = CASE WHEN ? IN ('sent', 'unknown', 'suppressed', 'expired', 'retry_queued') THEN ? ELSE sendEndedAt END
+           WHERE guid = ?`,
+          stage, now, detail.eventId ?? null, detail.reason ?? null,
+          detail.destinationStatus ?? null, stage, now, stage, now, stage, now, row.guid,
+        )
+      })
+    } catch {
+      this.recordReceiptFailure()
+    }
+  }
+
+  private receiptRow(where: string, value: string): ReceiptRow | undefined {
+    return this.sql.exec<ReceiptRow>(`${receiptSelect} WHERE ${where}`, value).toArray()[0]
+  }
+
+  private receiptEntry(row: ReceiptRow, now: number): ReceiptLedgerEntry {
+    const unresolved =
+      row.decision === 'accepted' &&
+      (row.stage === 'accepted' || row.stage === 'queued' || row.stage === 'sending' || row.stage === 'retry_queued')
+    const alert = unresolved && now - row.receivedAt >= receiptAlertAfter
+    return {
+      ...row,
+      alert,
+      alertReason: alert ? 'no_terminal_outcome_within_120s' : null,
+    }
+  }
+
+  // Mirror terminal event states written by breaker/rule suppression paths
+  // that do not go through enqueue/claim/finish.
+  private syncReceiptStages(now: number): void {
+    try {
+      this.sql.exec(
+        `UPDATE receipt_ledger SET stage = (SELECT state FROM events WHERE events.id = receipt_ledger.eventId),
+           reason = COALESCE(reason, (SELECT reason FROM events WHERE events.id = receipt_ledger.eventId)),
+           updatedAt = ?
+         WHERE stage IN ('accepted', 'queued', 'retry_queued', 'sending', 'deduped')
+           AND eventId IN (SELECT id FROM events WHERE state IN ('suppressed', 'expired', 'sent', 'unknown'))`,
+        now,
+      )
+    } catch {
+      this.recordReceiptFailure()
+    }
+  }
+
+  private pruneReceipts(now: number): void {
+    this.sql.exec('DELETE FROM receipt_ledger WHERE receivedAt <= ?', now - historyLifetime)
+    this.sql.exec(
+      `DELETE FROM receipt_ledger WHERE guid NOT IN
+         (SELECT guid FROM receipt_ledger ORDER BY receivedAt DESC, rowid DESC LIMIT ?)`,
+      receiptCap,
+    )
   }
 
   status(id: string): Status | null {
@@ -505,6 +786,22 @@ export class DeliveryQueue {
   }
 
   private prune(now: number): void {
+    try {
+      this.sql.exec(
+        `UPDATE receipt_ledger SET stage = 'unknown', destinationStatus = 'unknown', updatedAt = ?
+         WHERE stage = 'sending' AND eventId IN
+           (SELECT id FROM events WHERE state = 'sending' AND startedAt <= ?)`,
+        now, now - deliveryTimeout,
+      )
+      this.sql.exec(
+        `UPDATE receipt_ledger SET stage = 'expired', updatedAt = ?
+         WHERE stage IN ('queued', 'retry_queued') AND eventId IN
+           (SELECT id FROM events WHERE state = 'queued' AND createdAt + heldMs <= ?)`,
+        now, (this.holdSince ?? now) - pendingLifetime,
+      )
+    } catch {
+      this.recordReceiptFailure()
+    }
     this.sql.exec('DELETE FROM lease_snapshots WHERE retryAt <= ?', now)
     this.sql.exec('DELETE FROM delivery_retries WHERE retryAt <= ?', now - pendingLifetime)
     this.sql.exec('DELETE FROM retractions WHERE receivedAt <= ?', now - historyLifetime)

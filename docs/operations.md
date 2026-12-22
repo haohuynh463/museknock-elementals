@@ -36,6 +36,12 @@ Ask Muse to check the delivery status for the receipt ID. You can also repeat th
 
 If a delivery fails before submission, other chats can still receive notifications while that delivery waits for a retry. If the post may already have reached Muse, the Worker records `unknown` and leaves the decision to you. This avoids duplicating a post when its acknowledgement is lost. [Gadget SDK chat transport](https://github.com/facebookincubator/muse-gadget-sdk/blob/e17081a45941415d483642dbe21c2a2e6ef85a13/linux/src/musegadget/link_client.py)
 
+### GitHub receipt ledger
+
+When `ELEMENTALS_ROLE_KEY` is set, every signed GitHub push also writes one receipt-ledger row in the Durable Object, keyed by the `X-GitHub-Delivery` GUID. The row records the agent-status `seq`, role and token transition, the filter decision (`accepted` or `suppressed` with a reason such as `signal_token_zero` or `ref_not_for_role`), and each later stage: `queued`, `deduped`, `sending`, `retry_queued`, `sent`, `unknown`, `suppressed` or `expired`, with queue/send timestamps and the destination outcome. It stores no payload body and no secret. A redelivery with the same GUID only increments `duplicateCount`; it never creates a second receipt or a second wake. Only the newest 200 receipts are kept, for at most seven days. Ledger writes are fail-open: if a ledger write fails, the delivery decision stands and `ledgerWriteFailures` in the snapshot counts the failure.
+
+Ask Muse to call `list_delivery_receipts` (read access) with a `guid` or `seq` to trace one delivery, or with no filter for the newest receipts. A receipt with `alert: true` was accepted but had no terminal outcome within 120 seconds of receipt — GitHub may have received HTTP 200 while no wake reached the destination. A watchdog or Lead can poll this snapshot and alert on `alert: true` without redelivering the webhook, which would destroy the evidence. The stage on the alerting receipt shows where it stopped: `accepted` (never queued), `queued`/`retry_queued` (destination not sending), or `sending` (send started, outcome unconfirmed).
+
 Each receipt keeps its device pairing, VM and session ID. If you change the pairing or VM configuration, restore it before expiry to resume waiting deliveries. Register the destination on the settings page for each new pairing.
 
 ## Recover the credential encryption key
@@ -79,6 +85,7 @@ Each source can submit 10 new events per rolling 60 seconds. Excess requests rec
 | `list_sources` | No arguments. Lists sources with receipt history or delivery rules. | Read |
 | `get_delivery_status` | `id` (receipt ID). Returns delivery metadata without the event body. | Read |
 | `get_delivery_breaker` | Returns the global budget and attempts used by each source. | Read |
+| `list_delivery_receipts` | Optional `guid`, `seq`, `limit` (1–100). Returns the receipt-ledger snapshot: filter decision, token transition, queue/send stage, destination outcome, duplicate count and `alert` for accepted deliveries with no terminal outcome within 120 seconds. No payload body or secret. | Read |
 | `rearm_delivery_breaker` | `expectedGeneration`. Resets both budgets once a limit is reached and all in-flight sends finish. | Recovery |
 
 The settings link is a temporary capability. Keep it private, open it only on your Worker URL, and submit changes yourself in the browser. The page requires a same-origin form submission and uses an HTTP-only cookie after you open the link. Registration names are case-sensitive, with 1 to 64 characters after trimming. Start with a Unicode letter or number. You may then use letters, numbers, combining marks, spaces, periods, underscores, and hyphens. Session IDs are case-sensitive and accept 1–64 ASCII letters, digits or hyphens. Registration and selection verify that the session exists on Muse before changing the destination. Use the ID of the existing side chat. An authenticated notification returns HTTP `503` until the Worker can load the pairing and has an active destination.

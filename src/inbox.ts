@@ -9,7 +9,7 @@ import { pollDiscord, type DiscordCheckpoint } from './discord.ts'
 import { sendSideChat, sideChatExists, type Vm } from './link/chat.ts'
 import { getMuseVms, MuseCredentialRejected, refreshMuseDevice } from './muse-account.ts'
 import { bootstrapDevice, museDeviceSchema, pairingFingerprint, sideChatId, type MuseDevice, type MuseDeviceBindings } from './muse-device.ts'
-import { DeliveryQueue, type HookEvent } from './store.ts'
+import { DeliveryQueue, type HookEvent, type ReceiptLedgerInput } from './store.ts'
 import type { BatchResult, Claim, Outcome } from './delivery.ts'
 
 export type MuseBindings = MuseDeviceBindings & {
@@ -371,8 +371,14 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
 
   async enqueue(event: HookEvent) {
-    if (!this.credentialStorageReady) return { credentialStorageUnavailable: true } as const
-    if (!this.device || this.ctx.storage.kv.get(`rejected:${this.pairing}`)) return { missingDevice: true } as const
+    if (!this.credentialStorageReady) {
+      this.queue.noteReceiptStage({ eventKey: event.key }, 'suppressed', { reason: 'credential_storage_unavailable' })
+      return { credentialStorageUnavailable: true } as const
+    }
+    if (!this.device || this.ctx.storage.kv.get(`rejected:${this.pairing}`)) {
+      this.queue.noteReceiptStage({ eventKey: event.key }, 'suppressed', { reason: 'missing_device' })
+      return { missingDevice: true } as const
+    }
     const receipt = this.queue.enqueue(event)
     if ('state' in receipt && receipt.state === 'queued') {
       const alarm = await this.ctx.storage.getAlarm()
@@ -626,6 +632,15 @@ export class Inbox extends DurableObject<MuseBindings> {
   }
   status(id: string) {
     return this.queue.status(id)
+  }
+  recordReceipt(input: ReceiptLedgerInput) {
+    return this.queue.recordReceipt(input)
+  }
+  recordReceiptFailure() {
+    this.queue.recordReceiptFailure()
+  }
+  listReceipts(query: { guid?: string; seq?: number; limit?: number } = {}) {
+    return this.queue.listReceipts(query)
   }
   sources() {
     return this.queue.sources()

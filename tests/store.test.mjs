@@ -629,3 +629,77 @@ test('grouped provider callbacks share one delivery attempt through restart and 
   assert.equal(next.duplicate, false)
   assert.notEqual(next.id, receipt.id)
 })
+
+test('receipt ledger traces filter, dedupe, queue, send and destination outcome (MK-1..MK-5)', async () => {
+  const call = await registeredInbox('receipt-ledger')
+  const base = Date.now()
+  // MK-2: suppressed decision keeps its reason and never alerts.
+  const suppressed = await call('recordReceipt', {
+    guid: 'guid-zero', seq: 10, role: 't', token: '0',
+    decision: 'suppressed', reason: 'signal_token_zero', ref: 'refs/heads/agent-status',
+    commit: 'a'.repeat(40), receivedAt: base - 10 * 60_000,
+  })
+  assert.equal(suppressed.duplicate, false)
+  assert.equal(suppressed.entry.stage, 'suppressed')
+  assert.equal(suppressed.entry.alert, false)
+
+  // MK-1 + MK-4: accepted receipt, duplicate GUID idempotent, token transition.
+  const accepted = await call('recordReceipt', {
+    guid: 'guid-1', seq: 11, role: 't', token: '141',
+    decision: 'accepted', reason: 'signal_token_nonzero',
+    eventKey: 'elementals-t-141', ref: 'refs/heads/agent-status', commit: 'b'.repeat(40),
+  })
+  assert.equal(accepted.entry.tokenFrom, '0')
+  assert.equal(accepted.entry.tokenTo, '141')
+  const duplicate = await call('recordReceipt', {
+    guid: 'guid-1', seq: 11, role: 't', token: '141',
+    decision: 'accepted', reason: 'signal_token_nonzero', eventKey: 'elementals-t-141',
+  })
+  assert.equal(duplicate.duplicate, true)
+  assert.equal(duplicate.entry.duplicateCount, 1)
+
+  const queued = await call('enqueue', { source: 'github', key: 'elementals-t-141', type: 'push', text: '{}' })
+  assert.equal(queued.state, 'queued')
+  // Duplicate enqueue counts on the ledger without a second wake.
+  assert.equal((await call('enqueue', { source: 'github', key: 'elementals-t-141', type: 'push', text: '{}' })).duplicate, true)
+  let snapshot = await call('listReceipts', { guid: 'guid-1' })
+  assert.equal(snapshot.receipts.length, 1)
+  assert.equal(snapshot.receipts[0].stage, 'queued')
+  assert.equal(snapshot.receipts[0].eventId, queued.id)
+  assert.equal(snapshot.receipts[0].duplicateCount, 2)
+  assert.equal(snapshot.receipts[0].alert, false)
+
+  const claim = await call('claim')
+  snapshot = await call('listReceipts', { seq: 11 })
+  assert.equal(snapshot.receipts[0].stage, 'sending')
+  assert.equal(typeof snapshot.receipts[0].sendStartedAt, 'number')
+  // MK-3 fault injection: destination send failure retries, then unknown.
+  assert.equal(await call('finish', queued.id, claim.attempt, 'not_sent'), true)
+  snapshot = await call('listReceipts', { guid: 'guid-1' })
+  assert.equal(snapshot.receipts[0].stage, 'retry_queued')
+  assert.equal(snapshot.receipts[0].destinationStatus, 'not_sent')
+
+  // MK-3: accepted receipt with no terminal outcome after 120s alerts.
+  await call('recordReceipt', {
+    guid: 'guid-stuck', seq: 12, role: 't', token: '242',
+    decision: 'accepted', reason: 'signal_token_nonzero', eventKey: 'elementals-t-242',
+    receivedAt: base - 121_000,
+  })
+  snapshot = await call('listReceipts', { seq: 12 })
+  assert.equal(snapshot.receipts[0].alert, true)
+  assert.equal(snapshot.receipts[0].alertReason, 'no_terminal_outcome_within_120s')
+  assert.equal(snapshot.alertAfterMs, 120_000)
+
+  // MK-5: retention cap keeps only the newest 200 receipts.
+  for (let i = 0; i < 205; i++) {
+    await call('recordReceipt', {
+      guid: `guid-cap-${i}`, seq: 100 + i, role: 'q', token: String(i),
+      decision: 'suppressed', reason: 'signal_token_zero', receivedAt: base + i,
+    })
+  }
+  snapshot = await call('listReceipts', { limit: 100 })
+  assert.equal(snapshot.receipts.length, 100)
+  assert.equal((await call('listReceipts', { guid: 'guid-cap-0' })).receipts.length, 0)
+  assert.equal((await call('listReceipts', { guid: 'guid-cap-204' })).receipts.length, 1)
+  assert.equal(snapshot.ledgerWriteFailures, 0)
+})
