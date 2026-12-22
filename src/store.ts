@@ -98,7 +98,7 @@ const chatRetry = `LEFT JOIN delivery_retries r ON r.destination = events.destin
   AND r.vmId = events.vmId AND r.sessionId = events.sessionId`
 
 const receiptSelect = `SELECT guid, seq, role, tokenFrom, tokenTo, decision, reason, stage,
-  eventKey, eventId, ref, commitSha AS commit, receivedAt, updatedAt, queuedAt,
+  eventKey, eventId, ref, commitSha AS "commit", receivedAt, updatedAt, queuedAt,
   sendStartedAt, sendEndedAt, destinationStatus, duplicateCount FROM receipt_ledger`
 
 function decodeRule(row: RuleRow): Rule {
