@@ -7,7 +7,7 @@ import { startConfiguredWorker } from './worker.ts'
 const secret = 'github-webhook-test-secret'
 const repository = { full_name: 'example/project' }
 
-function post(origin: URL, payload: unknown, guid = randomUUID()) {
+function post(origin: URL, payload: unknown, guid: string = randomUUID()) {
   const body = JSON.stringify(payload)
   return fetch(new URL('/v1/hooks/github', origin), {
     method: 'POST',
