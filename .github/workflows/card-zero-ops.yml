@@ -1,0 +1,122 @@
+name: Card-zero ops
+# Approved card-zero path (Elementals Issue #141 CARD-2): deploy / cleanup /
+# verify / snapshot run only here, manually dispatched, using scoped secrets
+# set up once in GitHub Actions. Routine worker cron never calls Cloudflare
+# execute, public upload, or temporary KV/Worker operations (CARD-1 gate in
+# scripts/card-zero-gate.mjs enforces that outside this file).
+# One-time setup (Lead, secure entry, values never committed):
+#   CLOUDFLARE_API_TOKEN  scoped: Workers Scripts Edit + Workers KV Storage Edit
+#   CLOUDFLARE_ACCOUNT_ID account id of the Elementals Workers
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Operation to run
+        type: choice
+        options: [snapshot, verify-cleanup, cleanup-temp, deploy]
+        required: true
+      worker_name:
+        description: Worker name (deploy/snapshot target)
+        type: string
+        default: elementals-museknock-platform
+        required: true
+      role_key:
+        description: ELEMENTALS_ROLE_KEY var for deploy (t/l/g/p/c/q, empty = keep)
+        type: string
+        default: ''
+        required: false
+      dry_run:
+        description: Dry run (list targets only; deploy uses --dry-run)
+        type: boolean
+        default: true
+        required: true
+      confirm:
+        description: Type the operation name again to confirm
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: card-zero-ops
+  cancel-in-progress: false
+jobs:
+  ops:
+    runs-on: ubuntu-latest
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      OPERATION: ${{ inputs.operation }}
+      WORKER_NAME: ${{ inputs.worker_name }}
+      ROLE_KEY: ${{ inputs.role_key }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - name: Confirm + secrets present (values never printed)
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.confirm }}" != "$OPERATION" ]; then
+            echo "::error::confirm input must equal the operation name"; exit 1
+          fi
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::one-time secrets CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID are not set up yet (see docs/card-zero-ops.md)"
+            exit 1
+          fi
+          echo "operation=$OPERATION worker=$WORKER_NAME dry_run=$DRY_RUN actor=${{ github.actor }}"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - name: Snapshot / verify-cleanup (read-only)
+        if: inputs.operation == 'snapshot' || inputs.operation == 'verify-cleanup'
+        run: |
+          set -euo pipefail
+          echo "== KV namespaces (title/id) =="
+          npx wrangler kv namespace list | tee kv-list.json
+          echo "== Workers =="
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts" \
+            | jq -r '.result[].id' | tee workers.txt
+          echo "== Deployments for $WORKER_NAME =="
+          npx wrangler deployments list --name "$WORKER_NAME" || echo "no deployments listed"
+          tmp_kv=$(jq '[.[] | select(.title == "tmp-bundle-141-20261222")] | length' kv-list.json)
+          tmp_workers=$(grep -c '^tmp-bundle141' workers.txt || true)
+          echo "tmp_kv_namespaces=$tmp_kv tmp_workers=$tmp_workers"
+          if [ "$OPERATION" = "verify-cleanup" ] && { [ "$tmp_kv" != "0" ] || [ "$tmp_workers" != "0" ]; }; then
+            echo "::error::temporary resources still exist; run cleanup-temp"
+            exit 1
+          fi
+          echo "verify-cleanup: temporary KV/Worker absent" >> "$GITHUB_STEP_SUMMARY"
+      - name: Cleanup temporary KV/Worker (Issue #141 leftovers only)
+        if: inputs.operation == 'cleanup-temp'
+        run: |
+          set -euo pipefail
+          npx wrangler kv namespace list > kv-list.json
+          curl -sf -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts" \
+            | jq -r '.result[].id' > workers.txt
+          echo "targets:"; jq -r '.[] | select(.title == "tmp-bundle-141-20261222") | "kv \(.title) \(.id)"' kv-list.json
+          grep '^tmp-bundle141' workers.txt || echo "no tmp workers"
+          if [ "$DRY_RUN" = "true" ]; then echo "dry_run: nothing deleted"; exit 0; fi
+          for id in $(jq -r '.[] | select(.title == "tmp-bundle-141-20261222") | .id' kv-list.json); do
+            npx wrangler kv namespace delete --namespace-id "$id"
+          done
+          for name in $(grep '^tmp-bundle141' workers.txt || true); do
+            curl -sf -X DELETE -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$name" > /dev/null
+            echo "deleted worker $name"
+          done
+          echo "cleanup-temp done; re-run verify-cleanup for evidence" >> "$GITHUB_STEP_SUMMARY"
+      - name: Deploy worker (secrets/pairing preserved by wrangler)
+        if: inputs.operation == 'deploy'
+        run: |
+          set -euo pipefail
+          args=(--name "$WORKER_NAME" --minify)
+          if [ -n "$ROLE_KEY" ]; then args+=(--var "ELEMENTALS_ROLE_KEY:$ROLE_KEY"); fi
+          if [ "$DRY_RUN" = "true" ]; then
+            npx wrangler deploy --dry-run --outdir dist "${args[@]}"
+            sha256sum dist/index.js | tee bundle-sha256.txt
+          else
+            npx wrangler deploy "${args[@]}"
+          fi
+          echo "deploy worker=$WORKER_NAME dry_run=$DRY_RUN" >> "$GITHUB_STEP_SUMMARY"
