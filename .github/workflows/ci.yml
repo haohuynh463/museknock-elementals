@@ -16,6 +16,8 @@ jobs:
           cache: npm
       - run: npm ci --ignore-scripts
       - run: npm run check
+      - name: CARD-1 card-zero gate
+        run: node scripts/card-zero-gate.mjs
       - name: Test
         shell: bash
         run: set -o pipefail; npm test 2>&1 | tee test-output.txt
