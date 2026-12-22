@@ -21,6 +21,7 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
     'get_delivery_breaker',
     'get_delivery_status',
     'get_setup_status',
+    'list_delivery_receipts',
     'list_side_chats',
     'list_sources',
   ])
@@ -31,6 +32,7 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
     'get_delivery_breaker',
     'get_delivery_status',
     'get_setup_status',
+    'list_delivery_receipts',
     'list_side_chats',
     'list_sources',
     'send_test_notification',
@@ -44,6 +46,12 @@ test('MCP readers inspect delivery rules; only administrators can change them', 
   assert.deepEqual((await reader.callTool({ name: 'get_delivery_breaker' })).structuredContent, {
     state: 'disabled',
   })
+
+  const receipts = (await reader.callTool({ name: 'list_delivery_receipts', arguments: { seq: 999 } })).structuredContent
+  assertRecord(receipts)
+  assert.deepEqual(receipts.receipts, [])
+  assert.equal(receipts.alertAfterMs, 120000)
+  assert.equal(receipts.ledgerWriteFailures, 0)
 
   const pause = { name: 'set_source_paused', arguments: { source: 'ci', paused: true } }
   assert.equal((await reader.callTool(pause)).isError, true)

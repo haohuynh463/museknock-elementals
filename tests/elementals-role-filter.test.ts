@@ -1,19 +1,20 @@
 import assert from 'node:assert/strict'
 import { createHmac, randomUUID } from 'node:crypto'
 import { test } from 'node:test'
+import { connect } from './mcp-client.ts'
 import { startConfiguredWorker } from './worker.ts'
 
 const secret = 'github-webhook-test-secret'
 const repository = { full_name: 'example/project' }
 
-function post(origin: URL, payload: unknown) {
+function post(origin: URL, payload: unknown, guid: string = randomUUID()) {
   const body = JSON.stringify(payload)
   return fetch(new URL('/v1/hooks/github', origin), {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-GitHub-Event': 'push',
-      'X-GitHub-Delivery': randomUUID(),
+      'X-GitHub-Delivery': guid,
       'X-Hub-Signature-256': 'sha256=' + createHmac('sha256', secret).update(body).digest('hex'),
     },
     body,
@@ -74,6 +75,33 @@ test('worker role wakes only on its own non-zero token change', async (t) => {
     events.map((event) => event.key),
     ['elementals-t-222', 'elementals-t-333'],
   )
+
+  // Receipt ledger (MK-1/MK-2/MK-4): suppressed and accepted deliveries are
+  // traceable by seq/GUID through the read-only MCP snapshot, and a
+  // duplicate GUID neither wakes again nor creates a second receipt.
+  const reader = await connect(new URL('/mcp', worker.url), 'MCP_TOKEN-test')
+  t.after(() => reader.close())
+  const receipts = async (args: Record<string, unknown>) =>
+    ((await reader.callTool({ name: 'list_delivery_receipts', arguments: args })).structuredContent as {
+      receipts: Array<Record<string, unknown>>
+    }).receipts
+  const zero = await receipts({ seq: 1 })
+  assert.equal(zero.length, 1)
+  assert.equal(zero[0].decision, 'suppressed')
+  assert.equal(zero[0].reason, 'signal_token_zero')
+  assert.equal(zero[0].tokenTo, '0')
+  const accepted = await receipts({ seq: 2 })
+  assert.equal(accepted.length, 1)
+  assert.equal(accepted[0].decision, 'accepted')
+  assert.equal(accepted[0].stage, 'queued')
+  assert.equal(accepted[0].eventKey, 'elementals-t-222')
+  assert.equal(accepted[0].alert, false)
+  const guid = String(accepted[0].guid)
+  assert.equal((await post(worker.url, signal(2, { t: '222' }), guid)).status, 200)
+  const duplicate = await receipts({ guid })
+  assert.equal(duplicate.length, 1)
+  assert.ok(Number(duplicate[0].duplicateCount) >= 1)
+  assert.equal((await worker.storedEvents()).length, 2)
 })
 
 test('lead bell dedupes semantically and signal wakes only on l token', async (t) => {

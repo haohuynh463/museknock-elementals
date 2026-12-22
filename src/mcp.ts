@@ -10,6 +10,7 @@ export type McpRole = 'read' | 'admin' | 'recovery'
 type DeliveryControls = Pick<
   DurableObjectStub<Inbox>,
   | 'status'
+  | 'listReceipts'
   | 'breakerStatus'
   | 'rearmBreaker'
   | 'sources'
@@ -89,6 +90,21 @@ export async function handleMcp(
       if (!delivery) return failure('No delivery found for this receipt ID.')
       return result(delivery)
     },
+  )
+
+  server.registerTool(
+    'list_delivery_receipts',
+    {
+      description:
+        'Read-only receipt ledger snapshot for GitHub deliveries: filter by delivery GUID or agent-status seq, newest first. Each receipt shows filter decision, role/token transition, queue/send stage, destination outcome and duplicate count; alert=true means an accepted delivery had no terminal outcome within 120 seconds (HTTP 200 but possibly no wake). Use this to trace a lost wake without redelivering. Contains no payload body or secret.',
+      inputSchema: {
+        guid: z.string().min(1).max(160).optional(),
+        seq: z.number().int().nonnegative().optional(),
+        limit: z.number().int().min(1).max(100).optional(),
+      },
+      annotations: readOnly,
+    },
+    async ({ guid, seq, limit }) => result(await inbox.listReceipts({ guid, seq, limit })),
   )
 
   server.registerTool(

@@ -3,7 +3,8 @@ import { HTTPException } from 'hono/http-exception'
 import { z } from 'zod'
 import { identifier } from '../identifiers.ts'
 import { parseJson, verifyHmac, type ProviderDelivery } from '../provider.ts'
-import type { WorkerEnv } from '../webhook.ts'
+import type { ReceiptLedgerInput } from '../store.ts'
+import { inbox, type WorkerEnv } from '../webhook.ts'
 
 const repositoryEvent = z.object({
   repository: z.object({ full_name: z.string().min(1) }),
@@ -66,12 +67,19 @@ function hourBucket(timestamp: string | undefined): string | null {
   return new Date(time).toISOString().slice(0, 13)
 }
 
-function elementalsFilter(
-  role: RoleKey,
-  payload: unknown,
-): { key: string; kind: string; event: string; issue: number | null; seq: number | null; commit: string; at?: string } | null {
+type ElementalsDecision = {
+  accepted: { key: string; kind: string; event: string; issue: number | null; seq: number | null; commit: string; at?: string } | null
+  reason: string
+  seq: number | null
+  token: string | null
+  ref: string | null
+  commit: string | null
+}
+
+function elementalsFilter(role: RoleKey, payload: unknown): ElementalsDecision {
   const push = pushPayload.safeParse(payload)
-  if (!push.success) return null
+  if (!push.success)
+    return { accepted: null, reason: 'push_unparseable', seq: null, token: null, ref: null, commit: null }
   const { ref, after } = push.data
   if (ref === 'refs/heads/agent-status') {
     const message =
@@ -79,36 +87,66 @@ function elementalsFilter(
       push.data.commits?.[push.data.commits.length - 1]?.message ??
       ''
     const match = signalPattern.exec(message)
-    if (!match) return null
+    if (!match)
+      return { accepted: null, reason: 'signal_unparseable', seq: null, token: null, ref, commit: after }
     const tokens = Object.fromEntries(
       roleKeys.map((key, index) => [key, match[index + 2]]),
     ) as Record<RoleKey, string>
+    const seq = Number(match[1]) || null
     if (role === 'l') {
       const token = tokens.l
-      if (!token || token === '0') return null
+      if (!token || token === '0')
+        return { accepted: null, reason: 'signal_token_zero', seq, token: token ?? null, ref, commit: after }
       const bucket = hourBucket(push.data.head_commit?.timestamp)
       return {
-        key: bucket
-          ? `elementals-lead-signal-${token}-${bucket}`
-          : `elementals-lead-signal-${token}-${after}`,
-        kind: 'signal', event: 'agent-status', issue: Number(token) || null, seq: Number(match[1]) || null, commit: after,
-        at: push.data.head_commit?.timestamp,
+        accepted: {
+          key: bucket
+            ? `elementals-lead-signal-${token}-${bucket}`
+            : `elementals-lead-signal-${token}-${after}`,
+          kind: 'signal', event: 'agent-status', issue: Number(token) || null, seq, commit: after,
+          at: push.data.head_commit?.timestamp,
+        },
+        reason: 'signal_token_nonzero', seq, token, ref, commit: after,
       }
     }
     const token = tokens[role]
-    if (!token || token === '0') return null
-    return { key: `elementals-${role}-${token}`, kind: 'signal', event: 'agent-status', issue: Number(token) || null, seq: Number(match[1]) || null, commit: after, at: push.data.head_commit?.timestamp }
+    if (!token || token === '0')
+      return { accepted: null, reason: 'signal_token_zero', seq, token: token ?? null, ref, commit: after }
+    return {
+      accepted: { key: `elementals-${role}-${token}`, kind: 'signal', event: 'agent-status', issue: Number(token) || null, seq, commit: after, at: push.data.head_commit?.timestamp },
+      reason: 'signal_token_nonzero', seq, token, ref, commit: after,
+    }
   }
   if (role === 'l' && ref.startsWith('refs/heads/agent-events-')) {
     const message = push.data.head_commit?.message ?? ''
     const bell = /^agent-event\s+(\S+)\s+(\S+)\s+issue-(\d+)/.exec(message)
     const bucket = hourBucket(push.data.head_commit?.timestamp)
     if (bell && bucket) {
-      return { key: `elementals-lead-bell-${bell[1]}-${bell[2]}-issue-${bell[3]}-${bucket}`, kind: 'bell', event: bell[2], issue: Number(bell[3]), seq: null, commit: after, at: push.data.head_commit?.timestamp }
+      return {
+        accepted: { key: `elementals-lead-bell-${bell[1]}-${bell[2]}-issue-${bell[3]}-${bucket}`, kind: 'bell', event: bell[2], issue: Number(bell[3]), seq: null, commit: after, at: push.data.head_commit?.timestamp },
+        reason: 'lead_bell', seq: null, token: null, ref, commit: after,
+      }
     }
-    return { key: `elementals-lead-bell-${after}`, kind: 'bell', event: bell?.[2] ?? 'unknown', issue: bell ? Number(bell[3]) : null, seq: null, commit: after, at: push.data.head_commit?.timestamp }
+    return {
+      accepted: { key: `elementals-lead-bell-${after}`, kind: 'bell', event: bell?.[2] ?? 'unknown', issue: bell ? Number(bell[3]) : null, seq: null, commit: after, at: push.data.head_commit?.timestamp },
+      reason: 'lead_bell_unparseable', seq: null, token: null, ref, commit: after,
+    }
   }
-  return null
+  return { accepted: null, reason: 'ref_not_for_role', seq: null, token: null, ref, commit: after }
+}
+
+// Receipt ledger write is fail-open: a ledger error counts a metric and
+// never blocks or duplicates the wake itself.
+async function recordReceipt(env: WorkerEnv['Bindings'], input: ReceiptLedgerInput) {
+  try {
+    await inbox(env).recordReceipt(input)
+  } catch {
+    try {
+      await inbox(env).recordReceiptFailure()
+    } catch {
+      // Destination storage unavailable; delivery decision stands.
+    }
+  }
 }
 
 export async function github(
@@ -131,6 +169,14 @@ export async function github(
   if (type === 'ping') {
     if (!ping.safeParse(payload).success)
       throw new HTTPException(400, { message: 'Invalid GitHub ping' })
+    if (env.ELEMENTALS_ROLE_KEY) {
+      const delivery = request.headers.get('X-GitHub-Delivery') ?? ''
+      await recordReceipt(env, {
+        guid: /^[A-Za-z0-9-]{1,128}$/.test(delivery) ? delivery : 'ping-' + Date.now(),
+        seq: null, role: env.ELEMENTALS_ROLE_KEY, token: null,
+        decision: 'suppressed', reason: 'ping',
+      })
+    }
     return { response }
   }
   const schema = summaries.get(type)
@@ -139,10 +185,27 @@ export async function github(
   if (!summary.success) throw new HTTPException(400, { message: 'Invalid GitHub event payload' })
   const role = env.ELEMENTALS_ROLE_KEY
   if (role) {
+    const delivery = request.headers.get('X-GitHub-Delivery') ?? ''
+    const guid = /^[A-Za-z0-9-]{1,128}$/.test(delivery)
+      ? delivery
+      : 'body-' + Buffer.from(await crypto.subtle.digest('SHA-256', body)).toString('hex')
     if (!(roleKeys as readonly string[]).includes(role) || type !== 'push') {
+      await recordReceipt(env, {
+        guid, seq: null, role, token: null, decision: 'suppressed',
+        reason: type !== 'push' ? 'non_push_event' : 'invalid_role',
+      })
       return { response }
     }
-    const filtered = elementalsFilter(role as RoleKey, payload)
+    const decision = elementalsFilter(role as RoleKey, payload)
+    const filtered = decision.accepted
+    await recordReceipt(env, {
+      guid, seq: decision.seq, role, token: decision.token,
+      decision: filtered ? 'accepted' : 'suppressed',
+      reason: decision.reason,
+      eventKey: filtered?.key,
+      ref: decision.ref ?? undefined,
+      commit: decision.commit ?? undefined,
+    })
     if (!filtered) return { response }
     return {
       events: [
