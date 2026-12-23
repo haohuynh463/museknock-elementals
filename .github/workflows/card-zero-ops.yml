@@ -5,7 +5,12 @@ name: Card-zero ops
 # execute, public upload, or temporary KV/Worker operations (CARD-1 gate in
 # scripts/card-zero-gate.mjs enforces that outside this file).
 # One-time setup (Lead, secure entry, values never committed):
-#   CLOUDFLARE_API_TOKEN  scoped: Workers Scripts Edit + Workers KV Storage Edit
+#   CLOUDFLARE_API_TOKEN  scoped, account scope, Include the Elementals
+#     account only: Workers Scripts Edit + Workers KV Storage Edit +
+#     Workers Scripts Read + Workers KV Storage Read + Account Settings
+#     Read. Read/Edit are separate permission groups (Edit != Read); all
+#     three snapshot/verify-cleanup commands are reads, so Read is
+#     required — an Edit-only token fails snapshot with code 10000.
 #   CLOUDFLARE_ACCOUNT_ID account id of the Elementals Workers
 on:
   workflow_dispatch:

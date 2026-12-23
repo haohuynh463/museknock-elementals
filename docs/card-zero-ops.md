@@ -12,8 +12,15 @@ temporary KV/Worker operations is blocked by the CARD-1 static gate
 
 Repository secrets for `haohuynh463/museknock-elementals`:
 
-- `CLOUDFLARE_API_TOKEN` — scoped token: Workers Scripts Edit + Workers KV
-  Storage Edit on the Elementals account only.
+- `CLOUDFLARE_API_TOKEN` — scoped token, account scope, Include the
+  Elementals account only: Workers Scripts Edit + Workers KV Storage Edit +
+  Workers Scripts Read + Workers KV Storage Read + Account Settings Read.
+  Read and Edit are separate Cloudflare permission groups — Edit does not
+  imply Read. All three `snapshot`/`verify-cleanup` commands are reads
+  (`wrangler kv namespace list`, `GET .../workers/scripts`,
+  `wrangler deployments list`), so the Read permissions are required, not
+  optional; an Edit-only token fails `snapshot` at the first command with
+  `Authentication error [code: 10000]`.
 - `CLOUDFLARE_ACCOUNT_ID` — the account id.
 
 Until these exist the workflow fails fast with a setup message; that state is
