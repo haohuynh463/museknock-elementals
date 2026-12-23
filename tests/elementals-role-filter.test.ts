@@ -165,3 +165,53 @@ test('lead bell dedupes semantically and signal wakes only on l token', async (t
   assert.equal(payload.issue, 129)
   assert.equal(payload.at, '2026-12-21T14:10:00Z')
 })
+
+test('empty or invalid role fails closed with invalid_role receipt, no generic wake', async (t) => {
+  for (const role of ['', 'x']) {
+    const worker = await startConfiguredWorker(undefined, {
+      GITHUB_WEBHOOK_SECRET: secret,
+      ELEMENTALS_ROLE_KEY: role,
+    })
+    t.after(() => worker.close())
+    const guid = randomUUID()
+    // A signal that would wake role t, plus a generic main push: neither may
+    // enqueue while the role var is empty/invalid.
+    assert.equal((await post(worker.url, signal(1, { t: '222' }), guid)).status, 200)
+    assert.equal((await post(worker.url, push('refs/heads/main', 'e'.repeat(40)))).status, 200)
+    assert.equal((await worker.storedEvents()).length, 0)
+    const reader = await connect(new URL('/mcp', worker.url), 'MCP_TOKEN-test')
+    t.after(() => reader.close())
+    const receipts = ((await reader.callTool({
+      name: 'list_delivery_receipts',
+      arguments: { guid },
+    })).structuredContent as { receipts: Array<Record<string, unknown>> }).receipts
+    assert.equal(receipts.length, 1)
+    assert.equal(receipts[0].decision, 'suppressed')
+    assert.equal(receipts[0].reason, 'invalid_role')
+    assert.equal(receipts[0].role, role)
+  }
+})
+
+test('role t push on another ref is suppressed with ref_not_for_role receipt', async (t) => {
+  const worker = await startConfiguredWorker(undefined, {
+    GITHUB_WEBHOOK_SECRET: secret,
+    ELEMENTALS_ROLE_KEY: 't',
+  })
+  t.after(() => worker.close())
+  const guid = randomUUID()
+  assert.equal(
+    (await post(worker.url, push('refs/heads/agent-events-platform', 'b'.repeat(40)), guid)).status,
+    200,
+  )
+  assert.equal((await worker.storedEvents()).length, 0)
+  const reader = await connect(new URL('/mcp', worker.url), 'MCP_TOKEN-test')
+  t.after(() => reader.close())
+  const receipts = ((await reader.callTool({
+    name: 'list_delivery_receipts',
+    arguments: { guid },
+  })).structuredContent as { receipts: Array<Record<string, unknown>> }).receipts
+  assert.equal(receipts.length, 1)
+  assert.equal(receipts[0].decision, 'suppressed')
+  assert.equal(receipts[0].reason, 'ref_not_for_role')
+  assert.equal(receipts[0].role, 't')
+})
