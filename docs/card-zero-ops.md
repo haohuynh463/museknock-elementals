@@ -34,9 +34,14 @@ re-run `snapshot`; no worker code or prompt change is needed.
 - `verify-cleanup` — read-only evidence that temporary `tmp-bundle-141-*` KV
   and `tmp-bundle141*` Workers are absent; fails while any remains.
 - `cleanup-temp` — deletes only those temporary leftovers (`dry_run` first).
-- `deploy` — `wrangler deploy --name <worker>` (optional
-  `ELEMENTALS_ROLE_KEY` var); Worker secrets/pairing are preserved by
-  wrangler. `dry_run` builds and checksums the bundle only.
+- `deploy` — `wrangler deploy --name <worker>`; Worker secrets/pairing are
+  preserved by wrangler. Deploying an `elementals-*` worker requires an
+  explicit valid `role_key` (`g`/`p`/`t`/`q`/`c`/`l`): empty/invalid fails
+  closed before any Cloudflare call, because a deploy without the var reset
+  `ELEMENTALS_ROLE_KEY` to empty and silently disabled the role filter and
+  receipt ledger (Issue #141). `wrangler.jsonc` must not carry an empty
+  `ELEMENTALS_ROLE_KEY` var; `keep_vars` preserves the deployed role.
+  `dry_run` builds and checksums the bundle only.
 
 Routine operation target: `card_count_routine=0`; the only card/secret step
 is the one-time setup above (`card_count_setup<=1`, declared in advance).

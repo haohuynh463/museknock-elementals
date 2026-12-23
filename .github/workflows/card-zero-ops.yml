@@ -26,7 +26,7 @@ on:
         default: elementals-museknock-platform
         required: true
       role_key:
-        description: ELEMENTALS_ROLE_KEY var for deploy (t/l/g/p/c/q, empty = keep)
+        description: ELEMENTALS_ROLE_KEY var for deploy (required g/p/t/q/c/l for elementals-* workers; empty/invalid fails closed)
         type: string
         default: ''
         required: false
@@ -60,6 +60,23 @@ jobs:
           set -euo pipefail
           if [ "${{ inputs.confirm }}" != "$OPERATION" ]; then
             echo "::error::confirm input must equal the operation name"; exit 1
+          fi
+          # Role-key guard (Issue #141): deploying an elementals-* worker
+          # without an explicit valid role_key reset ELEMENTALS_ROLE_KEY to
+          # empty (wrangler.jsonc vars), silently disabling the role filter
+          # and receipt ledger. Fail closed before any Cloudflare call.
+          if [ "$OPERATION" = "deploy" ]; then
+            case "$WORKER_NAME" in
+              elementals-*)
+                case "$ROLE_KEY" in
+                  g|p|t|q|c|l) ;;
+                  *)
+                    echo "::error::deploying elementals worker $WORKER_NAME requires role_key one of g/p/t/q/c/l; empty/invalid role_key would reset ELEMENTALS_ROLE_KEY"
+                    exit 1
+                    ;;
+                esac
+                ;;
+            esac
           fi
           if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
             echo "::error::one-time secrets CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID are not set up yet (see docs/card-zero-ops.md)"

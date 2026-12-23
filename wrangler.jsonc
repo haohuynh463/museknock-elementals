@@ -3,7 +3,6 @@
   "name": "museknock",
   "keep_vars": true,
   "vars": {
-    "ELEMENTALS_ROLE_KEY": "",
     "CIRCUIT_BREAKER": "{\"enabled\":true,\"maxAttempts\":200,\"maxAttemptsPerSource\":100,\"suppressReturns\":true,\"autoRearmAfterMs\":900000}"
   },
   "main": "src/index.ts",

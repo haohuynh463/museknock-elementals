@@ -48,7 +48,10 @@ const ping = z.object({ zen: z.string() })
 // non-zero; the event key carries the token value so store dedupe makes a
 // repeated signal with the same token a no-op while a changed non-zero
 // token wakes again. Lead additionally receives agent-events-* bell pushes
-// and every agent-status signal change. Unset keeps upstream behavior.
+// and every agent-status signal change. Unset keeps upstream behavior;
+// an explicitly empty or invalid role fails closed (no generic enqueue,
+// receipt reason invalid_role) so a deploy that resets the var cannot
+// silently bypass the filter and receipt ledger (Issue #141).
 const roleKeys = ['g', 'p', 't', 'q', 'c', 'l'] as const
 type RoleKey = (typeof roleKeys)[number]
 const signalPattern =
@@ -169,12 +172,15 @@ export async function github(
   if (type === 'ping') {
     if (!ping.safeParse(payload).success)
       throw new HTTPException(400, { message: 'Invalid GitHub ping' })
-    if (env.ELEMENTALS_ROLE_KEY) {
+    if (env.ELEMENTALS_ROLE_KEY !== undefined) {
       const delivery = request.headers.get('X-GitHub-Delivery') ?? ''
       await recordReceipt(env, {
         guid: /^[A-Za-z0-9-]{1,128}$/.test(delivery) ? delivery : 'ping-' + Date.now(),
         seq: null, role: env.ELEMENTALS_ROLE_KEY, token: null,
-        decision: 'suppressed', reason: 'ping',
+        decision: 'suppressed',
+        reason: (roleKeys as readonly string[]).includes(env.ELEMENTALS_ROLE_KEY)
+          ? 'ping'
+          : 'invalid_role',
       })
     }
     return { response }
@@ -184,7 +190,7 @@ export async function github(
   const summary = schema.safeParse(payload)
   if (!summary.success) throw new HTTPException(400, { message: 'Invalid GitHub event payload' })
   const role = env.ELEMENTALS_ROLE_KEY
-  if (role) {
+  if (role !== undefined) {
     const delivery = request.headers.get('X-GitHub-Delivery') ?? ''
     const guid = /^[A-Za-z0-9-]{1,128}$/.test(delivery)
       ? delivery
@@ -192,7 +198,9 @@ export async function github(
     if (!(roleKeys as readonly string[]).includes(role) || type !== 'push') {
       await recordReceipt(env, {
         guid, seq: null, role, token: null, decision: 'suppressed',
-        reason: type !== 'push' ? 'non_push_event' : 'invalid_role',
+        reason: (roleKeys as readonly string[]).includes(role)
+          ? 'non_push_event'
+          : 'invalid_role',
       })
       return { response }
     }
